@@ -31,6 +31,7 @@ import org.springframework.retry.RetryContext;
 import org.springframework.retry.RetryException;
 import org.springframework.retry.RetryPolicy;
 import org.springframework.retry.RetryState;
+import org.springframework.retry.policy.CircuitBreakerRetryPolicy;
 import org.springframework.retry.policy.MapRetryContextCache;
 import org.springframework.retry.policy.NeverRetryPolicy;
 import org.springframework.retry.policy.SimpleRetryPolicy;
@@ -230,8 +231,9 @@ public class StatefulRecoveryRetryTests {
 	@Test
 	public void testCacheCapacity() throws Throwable {
 
+		MapRetryContextCache cache = new MapRetryContextCache(1);
 		this.retryTemplate.setRetryPolicy(new SimpleRetryPolicy(1));
-		this.retryTemplate.setRetryContextCache(new MapRetryContextCache(1));
+		this.retryTemplate.setRetryContextCache(cache);
 
 		RetryCallback<Object, Exception> callback = new RetryCallback<Object, Exception>() {
 			@Override
@@ -251,12 +253,79 @@ public class StatefulRecoveryRetryTests {
 
 		try {
 			this.retryTemplate.execute(callback, new DefaultRetryState("bar"));
-			fail("Expected RetryException");
+			fail("Expected RuntimeException");
 		}
-		catch (RetryException e) {
-			String message = e.getMessage();
-			assertTrue("Message does not contain 'capacity': " + message, message.indexOf("capacity") >= 0);
+		catch (RuntimeException e) {
+			assertEquals("Barf!", e.getMessage());
 		}
+
+		assertTrue(cache.containsKey("bar"));
+		assertFalse(cache.containsKey("foo"));
+	}
+
+	@Test
+	public void testDefaultCacheNotExhaustedByUniqueFailedKeys() throws Throwable {
+
+		this.retryTemplate.setRetryPolicy(new SimpleRetryPolicy(3));
+
+		RetryCallback<Object, Exception> callback = new RetryCallback<Object, Exception>() {
+			@Override
+			public Object doWithRetry(RetryContext context) throws Exception {
+				StatefulRecoveryRetryTests.this.count++;
+				throw new RuntimeException("Barf!");
+			}
+		};
+
+		// Failed items that are never presented again must not fill up the default cache
+		int attempts = MapRetryContextCache.DEFAULT_CAPACITY + 100;
+		for (int i = 0; i < attempts; i++) {
+			try {
+				this.retryTemplate.execute(callback, new DefaultRetryState("item-" + i));
+				fail("Expected RuntimeException");
+			}
+			catch (RuntimeException e) {
+				assertEquals("Unexpected failure for item " + i, "Barf!", e.getMessage());
+			}
+		}
+		assertEquals(attempts, this.count);
+	}
+
+	@Test
+	public void testCircuitBreakerNotBlockedWhenStatefulRetryCacheIsFull() throws Throwable {
+
+		this.retryTemplate.setRetryPolicy(new SimpleRetryPolicy(3));
+
+		RetryCallback<Object, Exception> failingCallback = new RetryCallback<Object, Exception>() {
+			@Override
+			public Object doWithRetry(RetryContext context) throws Exception {
+				throw new RuntimeException("Barf!");
+			}
+		};
+
+		// An attacker fills the stateful retry cache with unique failing items
+		for (int i = 0; i < MapRetryContextCache.DEFAULT_CAPACITY; i++) {
+			try {
+				this.retryTemplate.execute(failingCallback, new DefaultRetryState("attacker-" + i));
+				fail("Expected RuntimeException");
+			}
+			catch (RuntimeException e) {
+				assertEquals("Barf!", e.getMessage());
+			}
+		}
+
+		// A circuit breaker using the same template must still be usable
+		this.retryTemplate.setRetryPolicy(new CircuitBreakerRetryPolicy(new SimpleRetryPolicy(3)));
+		RetryCallback<Object, Exception> callback = new RetryCallback<Object, Exception>() {
+			@Override
+			public Object doWithRetry(RetryContext context) throws Exception {
+				StatefulRecoveryRetryTests.this.count++;
+				return "OK";
+			}
+		};
+		Object result = this.retryTemplate.execute(callback,
+				new DefaultRetryState("circuit", new BinaryExceptionClassifier(false)));
+		assertEquals("OK", result);
+		assertEquals(1, this.count);
 	}
 
 	@Test
